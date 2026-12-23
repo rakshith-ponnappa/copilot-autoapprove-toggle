@@ -1101,6 +1101,99 @@ describe('in-flight protection and defensive paths (mutation-driven)', () => {
   });
 });
 
+describe('late or lost Memento updates (I2)', () => {
+  const map = { toolA: true, toolC: false };
+  const isStashWrite = (key: string, value: unknown): boolean => key === LOCAL_STASH && value !== undefined;
+
+  it.each([1, 2])('TS-QA-12 %i lost stash write(s) are repeated before the setting is written', async (lost) => {
+    const h = createHarness({ user: map });
+    h.storage.dropNextUpdates(lost, isStashWrite);
+    let stashAtWrite: unknown;
+    h.settings.onWriteAttempt = (value) => {
+      if (value === true) {
+        stashAtWrite = h.storage.peek(LOCAL_STASH);
+      }
+    };
+    expect((await h.controller.enable()).kind).toBe('changed');
+    expect(stashAtWrite).toEqual({ v: 1, target: 'local', value: map });
+    expect(h.storage.updatesFor(LOCAL_STASH)).toHaveLength(lost + 1);
+    expect(h.logger.at('warn')).toEqual(
+      Array.from({ length: lost }, (_, i): unknown =>
+        expect.stringContaining(`could not be read back (attempt ${String(i + 1)})`),
+      ),
+    );
+  });
+
+  it('TS-QA-34 a stash that can never be read back ⇒ blocked/write-failed and auto-approve is not turned on', async () => {
+    const h = createHarness({ user: map });
+    h.storage.dropNextUpdates(3, isStashWrite);
+    const outcome = await h.controller.enable();
+    expect(outcome).toMatchObject({
+      kind: 'blocked',
+      reason: 'write-failed',
+      detail: 'the previous value could not be read back after storing it',
+    });
+    expect(h.storage.updatesFor(LOCAL_STASH)).toHaveLength(3);
+    expect(h.settings.changeWrites).toEqual([]);
+    expect(h.settings.userValue).toEqual(map);
+  });
+
+  it('TS-QA-12 a value that JSON changes on the way to storage still counts as stored', async () => {
+    const h = createHarness({ user: { toolA: true, toolB: undefined } });
+    const update = h.storage.update.bind(h.storage);
+    h.storage.update = (key, value) =>
+      update(key, value === undefined ? undefined : (JSON.parse(JSON.stringify(value)) as unknown));
+    expect((await h.controller.enable()).kind).toBe('changed');
+    expect(h.logger.at('warn')).toEqual([]);
+  });
+
+  it.each([
+    ['disappears', undefined],
+    ['reverts to an older one', { v: 1, target: 'local', value: { stale: true } }],
+  ])('TS-USR-11 the stored stash %s after turning on ⇒ turning off still restores the map', async (_name, late) => {
+    const h = createHarness({ user: map });
+    await h.controller.enable();
+    if (late === undefined) {
+      h.storage.data.delete(LOCAL_STASH);
+    } else {
+      h.storage.seed(LOCAL_STASH, late);
+    }
+    expect((await h.controller.disable()).kind).toBe('changed');
+    expect(h.settings.userValue).toEqual(map);
+  });
+
+  it('TS-QA-16 the stash disappears before a failed verify ⇒ the map is still restored', async () => {
+    const h = createHarness({ user: map });
+    h.settings.setOverride(false);
+    h.settings.onWriteAttempt = (value) => {
+      if (value === true) {
+        h.storage.data.delete(LOCAL_STASH);
+      }
+    };
+    expect(await h.controller.enable()).toMatchObject({ kind: 'blocked', reason: 'verify-failed' });
+    expect(h.settings.userValue).toEqual(map);
+  });
+
+  it("TS-USR-13 this window's copy is forgotten after an external turn-off, even when storage is already empty", async () => {
+    const h = createHarness({ user: map });
+    await h.controller.enable();
+    h.storage.data.delete(LOCAL_STASH);
+    h.settings.externalSet(undefined);
+    h.settings.externalSet(true);
+    await h.controller.disable();
+    expect(h.settings.userValue).toBe(false);
+  });
+
+  it("TS-USR-13 this window's copy is forgotten after a turn-off, so a later external turn-on restores nothing old", async () => {
+    const h = createHarness({ user: map });
+    await h.controller.enable();
+    await h.controller.disable();
+    h.settings.externalSet(true);
+    await h.controller.disable();
+    expect(h.settings.userValue).toBe(false);
+  });
+});
+
 describe('localized policy message (TS-QA-46)', () => {
   it('TS-QA-46 enable: French policy text ⇒ blocked/write-failed with the exact raw detail shown verbatim', async () => {
     const h = createHarness({ user: false });

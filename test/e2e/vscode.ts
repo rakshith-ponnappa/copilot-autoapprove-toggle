@@ -16,7 +16,8 @@ const SEED_SETTINGS: Readonly<Record<string, unknown>> = {
   'security.workspace.trust.enabled': false,
   'update.mode': 'none',
   'extensions.autoCheckUpdates': false,
-  'extensions.autoUpdate': false,
+  // 'off', not false: newer builds migrate the old boolean at an unpredictable moment, rewriting settings.json mid-test.
+  'extensions.autoUpdate': 'off',
   'telemetry.telemetryLevel': 'off',
 };
 

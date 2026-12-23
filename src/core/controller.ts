@@ -6,6 +6,7 @@ import { resolveState, statesEqual } from './state';
 import type {
   AutoApproveControllerApi,
   AutoApproveSnapshot,
+  AutoApproveStash,
   AutoApproveState,
   BlockedReason,
   ControllerDeps,
@@ -27,6 +28,9 @@ const UNSUPPORTED_STATE: AutoApproveState = Object.freeze({
   managed: false,
   userSettingOn: false,
 });
+
+/** Stash writes are read back; a write that was dropped by the Memento is repeated up to this many times. */
+const STASH_WRITE_ATTEMPTS = 3;
 
 const CHANGED: Result = { kind: 'changed' };
 const UNCHANGED: Result = { kind: 'unchanged' };
@@ -66,6 +70,13 @@ export class AutoApproveController implements AutoApproveControllerApi {
   private inFlight = false;
   private pendingToggle: Promise<ToggleOutcome> | undefined;
   private disposed = false;
+  /**
+   * The stash this window wrote for the current turn-on. VS Code replaces the whole Memento whenever a storage change
+   * event arrives, so a late event for an earlier write can bring back older values or discard an update that has not
+   * been sent yet; storage alone cannot be trusted right after a write. Same lifetime as the stored entry: dropped as
+   * soon as the user value is seen to be anything but `true`.
+   */
+  private ownStash: AutoApproveStash | undefined;
 
   constructor(private readonly deps: ControllerDeps) {
     this.currentState = this.tryResolve() ?? UNSUPPORTED_STATE;
@@ -272,7 +283,7 @@ export class AutoApproveController implements AutoApproveControllerApi {
     this.inFlight = true;
     if (snapshot.globalValue !== true) {
       try {
-        await writeStash(this.deps.storage, createStash(this.deps.settings.targetId, snapshot.globalValue));
+        await this.storeStash(createStash(this.deps.settings.targetId, snapshot.globalValue));
       } catch (e) {
         return this.storageWriteFailed('previous value', e);
       }
@@ -290,8 +301,30 @@ export class AutoApproveController implements AutoApproveControllerApi {
     return blocked('verify-failed');
   }
 
+  /** Writes the stash and checks that it can be read back, repeating the write if a late change event replaced it. */
+  private async storeStash(stash: AutoApproveStash): Promise<void> {
+    const { storage } = this.deps;
+    // Storage keeps JSON (and key order), so compare the serialized form.
+    const expected = JSON.stringify(stash);
+    for (let attempt = 1; attempt <= STASH_WRITE_ATTEMPTS; attempt++) {
+      await writeStash(storage, stash);
+      if (JSON.stringify(readStash(storage, stash.target)) === expected) {
+        this.ownStash = stash;
+        return;
+      }
+      this.deps.logger.warn(`Stored previous value could not be read back (attempt ${attempt})`);
+    }
+    throw new Error('the previous value could not be read back after storing it');
+  }
+
+  /** The stash to restore for the current target: this window's own copy first, then whatever is in storage. */
+  private currentStash(): AutoApproveStash | undefined {
+    const { storage, settings } = this.deps;
+    return this.ownStash?.target === settings.targetId ? this.ownStash : readStash(storage, settings.targetId);
+  }
+
   private async restoreAfterFailedEnable(): Promise<void> {
-    const stash = readStash(this.deps.storage, this.deps.settings.targetId);
+    const stash = this.currentStash();
     const previous = stash && 'value' in stash ? stash.value : undefined;
     try {
       await this.deps.settings.writeUserValue(previous);
@@ -326,7 +359,7 @@ export class AutoApproveController implements AutoApproveControllerApi {
 
   /** Restores the stashed user value for this target when it is safe to; otherwise writes `false`. */
   private disableTarget(): { readonly value: unknown; readonly restoring: boolean } {
-    const stash = readStash(this.deps.storage, this.deps.settings.targetId);
+    const stash = this.currentStash();
     if (stash && stash.value !== true) {
       return { value: 'value' in stash ? stash.value : undefined, restoring: true };
     }
@@ -347,6 +380,7 @@ export class AutoApproveController implements AutoApproveControllerApi {
   }
 
   private async clearStashBestEffort(): Promise<void> {
+    this.ownStash = undefined;
     try {
       await clearStash(this.deps.storage, this.deps.settings.targetId);
     } catch (e) {
@@ -366,9 +400,12 @@ export class AutoApproveController implements AutoApproveControllerApi {
       this.deps.logger.error(`Could not read the setting after a change: ${errorMessage(e)}`);
       return;
     }
-    if (!this.inFlight && snapshot.globalValue !== true && this.hasStash()) {
-      this.deps.logger.info('change decision=clear-stash-after-external-change');
-      void this.clearStashBestEffort();
+    if (!this.inFlight && snapshot.globalValue !== true) {
+      this.ownStash = undefined;
+      if (this.hasStash()) {
+        this.deps.logger.info('change decision=clear-stash-after-external-change');
+        void this.clearStashBestEffort();
+      }
     }
     this.setState(resolveState(snapshot, false));
   }

@@ -27,6 +27,7 @@ export class FakeStorage implements StoragePort {
   /** When set, `get()` throws this message. */
   getError: string | undefined;
   private readonly failures: Failure[] = [];
+  private readonly drops: FailureMatcher[] = [];
 
   constructor(initial: Readonly<Record<string, unknown>> = {}) {
     for (const [key, value] of Object.entries(initial)) {
@@ -56,6 +57,11 @@ export class FakeStorage implements StoragePort {
       }
     }
     this.updates.push({ key, value, error: undefined });
+    const drop = this.drops.findIndex((matches) => matches(key, value));
+    if (drop >= 0) {
+      this.drops.splice(drop, 1);
+      return Promise.resolve();
+    }
     if (value === undefined) {
       this.data.delete(key);
     } else {
@@ -67,6 +73,14 @@ export class FakeStorage implements StoragePort {
   /** The next update whose key/value matches (any by default) fails once. */
   failNextUpdate(message: string, matches: FailureMatcher = () => true, sync = false): void {
     this.failures.push({ matches, message, sync });
+  }
+
+  /**
+   * The next `count` matching updates resolve but are lost, like a VS Code Memento update that a late change event for
+   * an earlier write overwrites before it is sent.
+   */
+  dropNextUpdates(count: number, matches: FailureMatcher = () => true): void {
+    this.drops.push(...Array.from({ length: count }, () => matches));
   }
 
   /** Stored value without recording a `get` (deep copy). */
