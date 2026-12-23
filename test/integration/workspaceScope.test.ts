@@ -41,6 +41,13 @@ function hashTree(dir: string): Record<string, string> {
   return out;
 }
 
+/** Entries of the profile's User folder plus the content of User/snippets, which the harness creates empty. */
+function userFiles(): string[] {
+  const user = join(userDataDir(), 'User');
+  const snippets = readdirSync(join(user, 'snippets')).map((name) => `snippets/${name}`);
+  return [...readdirSync(user), ...snippets].sort();
+}
+
 function withoutAutoApprove(settings: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(settings).filter(([key]) => key !== AUTO_APPROVE_SETTING_ID));
 }
@@ -73,7 +80,7 @@ describe('workspace scope and footprint (integration)', () => {
     spyWindow('Turn On');
     const userSettingsBefore = withoutAutoApprove(readUserSettings());
     const workspaceBefore = hashTree(workspaceRoot());
-    const userDirBefore = readdirSync(join(userDataDir(), 'User')).sort();
+    const userDirBefore = userFiles();
 
     const check = (step: string): void => {
       assert.deepEqual(withoutAutoApprove(readUserSettings()), userSettingsBefore, `${step}: other user settings`);
@@ -89,9 +96,7 @@ describe('workspace scope and footprint (integration)', () => {
     await setUserAutoApprove(undefined);
     check('external disable');
 
-    const created = readdirSync(join(userDataDir(), 'User'))
-      .sort()
-      .filter((name) => !userDirBefore.includes(name));
+    const created = userFiles().filter((name) => !userDirBefore.includes(name));
     assert.deepEqual(created, [], 'no new files in the profile User folder (keybindings, tasks, snippets…)');
   });
 });

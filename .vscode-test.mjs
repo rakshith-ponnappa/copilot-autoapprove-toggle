@@ -27,7 +27,9 @@ const SEED_USER_SETTINGS = {
   'security.workspace.trust.enabled': false,
   'update.mode': 'none',
   'extensions.autoCheckUpdates': false,
-  'extensions.autoUpdate': false,
+  // 'off', not false: newer builds migrate the old boolean at an unpredictable moment, rewriting settings.json mid-test.
+  // Older builds ignore the value; extensions.autoCheckUpdates already prevents updates there.
+  'extensions.autoUpdate': 'off',
   'telemetry.telemetryLevel': 'off',
 };
 
@@ -43,7 +45,8 @@ function isolatedProfile(label, short) {
   for (const dir of [profileDir, homeDir]) {
     rmSync(dir, { recursive: true, force: true });
   }
-  for (const dir of [join(userDataDir, 'User'), extensionsDir, homeDir]) {
+  // VS Code creates User/snippets by itself at an unpredictable moment; make it part of the starting point.
+  for (const dir of [join(userDataDir, 'User', 'snippets'), extensionsDir, homeDir]) {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(join(userDataDir, 'User', 'settings.json'), `${JSON.stringify(SEED_USER_SETTINGS, null, 2)}\n`);

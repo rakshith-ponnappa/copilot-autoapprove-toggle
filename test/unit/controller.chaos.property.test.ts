@@ -134,6 +134,8 @@ interface Op {
   readonly promise: Promise<unknown>;
   probedUnderPolicy: boolean;
   confirmed: boolean;
+  /** `initialize` only: the operation has finished (and its stash was checked), but its promise may still be settling. */
+  ended: boolean;
   /** Set when the op attempted to write `true` (enable path); holds the user value just before that write. */
   enableWrite: { readonly prior: unknown } | undefined;
 }
@@ -145,7 +147,7 @@ interface Machine {
   readonly prefs: FakePreferences;
   readonly logger: FakeLogger;
   controller: AutoApproveController;
-  /** Unsettled, non-coalesced operations of this machine, FIFO (the head is the one executing). */
+  /** Unsettled, non-coalesced operations of this machine, FIFO (see `running` for the one executing). */
   readonly pending: Op[];
   /** I2 bookkeeping: prior user value captured by our last successful enable, while nothing else touched it. */
   i2: { readonly prior: unknown; clean: boolean } | undefined;
@@ -215,9 +217,39 @@ class World {
     };
   }
 
+  /** The operation the controller is executing now: a finished initialize() stays in `pending` until it settles. */
+  private running(m: Machine): Op | undefined {
+    return m.pending.find((op) => !op.ended);
+  }
+
+  /**
+   * I3 for `initialize`, checked synchronously when the operation logs its outcome. Its promise settles a few
+   * microtasks later, and by then a queued enable may already be running and have stored a fresh stash.
+   */
+  private checkAfterInitialize(m: Machine): void {
+    const op = m.pending.find((p) => p.kind === 'initialize' && !p.ended);
+    if (!op) {
+      this.violations.push(`${m.name}: initialize finished but was never started`);
+      return;
+    }
+    op.ended = true;
+    const { targetId } = m.settings;
+    const entry = this.storage.peek(stashKeyFor(targetId));
+    if (entry !== undefined && (m.settings.read().globalValue !== true || !isValidStash(entry, targetId))) {
+      this.stashMayRemain(stashKeyFor(targetId), `I3: ${m.name} initialize kept a stale/invalid stash`);
+    }
+  }
+
   private instrument(m: Machine): void {
+    const info = m.logger.info.bind(m.logger);
+    m.logger.info = (message) => {
+      info(message);
+      if (message.startsWith('initialize origin=')) {
+        this.checkAfterInitialize(m);
+      }
+    };
     m.settings.onWriteAttempt = (value, identity) => {
-      const head = m.pending[0];
+      const head = this.running(m);
       if (identity) {
         if (head && m.settings.hasPolicy) {
           head.probedUnderPolicy = true;
@@ -240,7 +272,7 @@ class World {
     };
     const confirmEnable = m.confirm.confirmEnable.bind(m.confirm);
     m.confirm.confirmEnable = () => {
-      const head = m.pending[0];
+      const head = this.running(m);
       if (!head || head.kind === 'disable' || head.kind === 'initialize') {
         this.violations.push(`${m.name}: dialog shown outside an enable (${head?.kind ?? 'none'})`);
       }
@@ -279,6 +311,7 @@ class World {
       promise,
       probedUnderPolicy: false,
       confirmed: false,
+      ended: false,
       enableWrite: undefined,
     };
     m.pending.push(op);
@@ -297,15 +330,14 @@ class World {
       this.violations.push(`FIFO: ${m.name} ${op.kind} settled out of order`);
     }
     m.pending.splice(m.pending.indexOf(op), 1);
-    const key = stashKeyFor(m.settings.targetId);
-    const fresh = m.settings.read();
     if (op.kind === 'initialize') {
-      const entry = this.storage.peek(key);
-      if (entry !== undefined && (fresh.globalValue !== true || !isValidStash(entry, m.settings.targetId))) {
-        this.stashMayRemain(key, `I3: ${m.name} initialize kept a stale/invalid stash`);
+      if (!op.ended) {
+        this.violations.push(`I3: ${m.name} initialize finished without its stash check`);
       }
       return;
     }
+    const key = stashKeyFor(m.settings.targetId);
+    const fresh = m.settings.read();
     if (!outcome) {
       return;
     }
@@ -401,9 +433,13 @@ class World {
         const m = this.machine(s.m);
         this.noteSecrets(s.value);
         this.dirty(m);
+        const before = m.settings.userValue;
         m.settings.externalSet(s.value);
         const key = stashKeyFor(m.settings.targetId);
-        if (m.settings.userValue !== true && this.storage.peek(key) !== undefined) {
+        // Writing the value that is already there changes nothing, so VS Code fires no event and the controller cannot
+        // react; a corrupt entry seeded while the setting is off then stays until the next change or initialize().
+        const changed = !isDeepStrictEqual(before, m.settings.userValue);
+        if (changed && m.settings.userValue !== true && this.storage.peek(key) !== undefined) {
           this.stashMayRemain(key, `I3: ${m.name} stash survived an external disable`);
         }
         break;
@@ -521,14 +557,14 @@ describe('controller chaos (model-based, seeded)', () => {
             for (const m of world.machines) {
               world.checkState(m);
             }
-            expect(world.violations, `after step ${JSON.stringify(s)}`).toEqual([]);
+            expect(world.violations, `after step ${JSON.stringify(s)}: ${world.violations.join('; ')}`).toEqual([]);
           }
           for (const m of world.machines) {
             m.controller.dispose();
             await world.drain(m);
           }
           await world.settle();
-          expect(world.violations).toEqual([]);
+          expect(world.violations, `after draining: ${world.violations.join('; ')}`).toEqual([]);
           expect(unhandled).toEqual([]);
           const secrets = [...world.secrets];
           for (const m of world.machines) {
@@ -538,6 +574,59 @@ describe('controller chaos (model-based, seeded)', () => {
       ),
       fcParams({ numRuns: 150 }),
     );
+  });
+
+  it('TS-AI-11 regression: a corrupt stash seeded while off survives a no-op external write, then the next change or initialize() clears it', async () => {
+    // Shrunk from FC_SEED=-759241680 FC_PATH=706:3:1:2:3:6.
+    const corrupt: Step = { t: 'corrupt', m: 0, value: { v: 1, target: 'local', value: true } };
+    const noop: Step = { t: 'external', m: 0, value: false };
+    const key = stashKeyFor('local');
+    const cleanups: Step[] = [
+      { t: 'external', m: 0, value: null },
+      { t: 'initialize', m: 0 },
+    ];
+    for (const cleanup of cleanups) {
+      const world = new World([false, true]);
+      for (const m of world.machines) {
+        world.start(m, 'initialize', 'external');
+      }
+      await world.settle();
+      for (const s of [corrupt, noop, { t: 'retarget' } satisfies Step]) {
+        await world.apply(s);
+        for (const m of world.machines) {
+          world.checkState(m);
+        }
+        expect(world.violations, `after step ${JSON.stringify(s)}`).toEqual([]);
+      }
+      expect(world.storage.peek(key)).toEqual(corrupt.value);
+      expect(world.machine(0).settings.userValue).toBe(false);
+      await world.apply(cleanup);
+      expect(world.storage.peek(key), `after ${cleanup.t}`).toBeUndefined();
+      expect(world.violations).toEqual([]);
+    }
+  });
+
+  it('TS-AI-11 regression: an enable queued behind initialize() may store its stash before the initialize promise settles', async () => {
+    // Shrunk from FC_SEED=494420780 FC_PATH=1114:0:0:2:2:4:6:6:7:7:7.
+    const world = new World([true, {}]);
+    for (const m of world.machines) {
+      world.start(m, 'initialize', 'external');
+    }
+    await world.settle();
+    const steps: Step[] = [
+      { t: 'op', m: 1, kind: 'toggle', origin: 'statusBar', answer: 'hold' },
+      { t: 'initialize', m: 1 },
+      { t: 'op', m: 1, kind: 'enable', origin: 'statusBar', answer: true },
+      { t: 'resolve', m: 1, answer: false },
+    ];
+    for (const s of steps) {
+      await world.apply(s);
+      expect(world.violations, `after step ${JSON.stringify(s)}`).toEqual([]);
+    }
+    const remote = world.machine(1);
+    expect(remote.pending).toEqual([]);
+    expect(remote.settings.userValue).toBe(true);
+    expect(world.storage.peek(stashKeyFor(REMOTE_TARGET))).toEqual({ v: 1, target: REMOTE_TARGET, value: {} });
   });
 
   it('TS-AI-10 I2 — enable→disable restores the exact prior value per machine, with two targets sharing storage', async () => {
